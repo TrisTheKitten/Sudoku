@@ -1,5 +1,7 @@
 # My Sudoku (React + Vite + Tailwind)
 
+## Try out here : https://idk-sudoku-ig.vercel.app/
+
 ## Install
 
 ```bash
