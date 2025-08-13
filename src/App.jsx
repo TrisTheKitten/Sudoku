@@ -223,9 +223,22 @@ export default function SudokuApp() {
   const [history, setHistory] = useState([]);
   const [theme, setTheme] = useState("dark");
   const [leaderboard, setLeaderboard] = useState([]);
+  const [mobileLbOpen, setMobileLbOpen] = useState(false);
 
   const [hint, setHint] = useState(null); 
   const [hintStep, setHintStep] = useState(0);
+  const [displayedScore, setDisplayedScore] = useState(0);
+  const scoreAnimRef = useRef(null);
+
+  const [cellScoreBursts, setCellScoreBursts] = useState([]);
+  const burstIdRef = useRef(1);
+
+  const [scoreBump, setScoreBump] = useState(false);
+  const prevScoreRef = useRef(0);
+
+  const [animCells, setAnimCells] = useState(new Set());
+  const prevCompletedUnitsRef = useRef(new Set());
+  const suppressNextUnitAnimRef = useRef(true);
 
   const workerRef = useRef(null);
   const pendingRef = useRef(new Map());
@@ -293,6 +306,9 @@ export default function SudokuApp() {
     setElapsed(0);
     setHistory([]);
     setHint(null);
+    prevCompletedUnitsRef.current = new Set();
+    setAnimCells(new Set());
+    suppressNextUnitAnimRef.current = true;
     const target = (diff === "Expert" || diff === "Master" || diff === "Extreme") ? 2 : 1;
     prefill(diff, target);
   };
@@ -362,6 +378,17 @@ export default function SudokuApp() {
     if (notesMode) {
       setNotes((ns)=>{ const cp = ns.map((s)=>new Set([...s])); if (cp[selected].has(d)) cp[selected].delete(d); else cp[selected].add(d); return cp; });
       return;
+    }
+    if (d === solution[selected] && values[selected] !== solution[selected] && !given[selected] && !locked[selected]) {
+      const nextCorrect = progressCorrect + 1;
+      const nextRatio = totalPlayable ? nextCorrect / totalPlayable : 0;
+      const nextScore = computeScore(difficulty, elapsed, mistakes, usedHints, nextRatio);
+      const delta = nextScore - scorePoints;
+      if (delta > 0) {
+        const id = burstIdRef.current++;
+        setCellScoreBursts((arr) => [...arr, { id, index: selected, amount: delta }]);
+        setTimeout(() => setCellScoreBursts((arr) => arr.filter((b) => b.id !== id)), 900);
+      }
     }
     setValues((v)=>{ const cp=v.slice(); cp[selected]=d; return cp; });
     setNotes((ns)=>{ const cp=ns.map((s)=>new Set([...s])); cp[selected].clear(); return cp; });
@@ -478,6 +505,32 @@ export default function SudokuApp() {
   const sortedLeaderboard = useMemo(() => (Array.isArray(leaderboard) ? leaderboard.slice().sort((a,b)=>b.score - a.score) : []), [leaderboard]);
 
   useEffect(() => {
+    if (scorePoints > prevScoreRef.current) {
+      setScoreBump(true);
+      setTimeout(() => setScoreBump(false), 180);
+    }
+    prevScoreRef.current = scorePoints;
+  }, [scorePoints]);
+
+  useEffect(() => {
+    const from = typeof displayedScore === "number" ? displayedScore : 0;
+    const to = scorePoints;
+    const durationMs = 600;
+    let startTs = null;
+    if (scoreAnimRef.current) cancelAnimationFrame(scoreAnimRef.current);
+    const step = (ts) => {
+      if (startTs == null) startTs = ts;
+      const t = Math.min(1, (ts - startTs) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const val = Math.round(from + (to - from) * eased);
+      setDisplayedScore(val);
+      if (t < 1) scoreAnimRef.current = requestAnimationFrame(step);
+    };
+    scoreAnimRef.current = requestAnimationFrame(step);
+    return () => { if (scoreAnimRef.current) cancelAnimationFrame(scoreAnimRef.current); };
+  }, [scorePoints]);
+
+  useEffect(() => {
     if (won && !savedWinRef.current) {
       const rec = { id: Date.now(), score: scorePoints, difficulty, time: elapsed };
       const next = [rec, ...loadLeaderboard()];
@@ -487,6 +540,57 @@ export default function SudokuApp() {
     }
     if (!won) savedWinRef.current = false;
   }, [won, scorePoints, difficulty, elapsed]);
+
+  useEffect(() => {
+    const completed = new Set();
+    for (let r = 0; r < 9; r++) {
+      const unit = cellsInRow(r);
+      if (unit.every((i) => values[i] !== 0 && values[i] === solution[i])) completed.add(`r-${r}`);
+    }
+    for (let c = 0; c < 9; c++) {
+      const unit = cellsInCol(c);
+      if (unit.every((i) => values[i] !== 0 && values[i] === solution[i])) completed.add(`c-${c}`);
+    }
+    for (let br = 0; br < 3; br++) {
+      for (let bc = 0; bc < 3; bc++) {
+        const unit = cellsInBoxRC(br, bc);
+        if (unit.every((i) => values[i] !== 0 && values[i] === solution[i])) completed.add(`b-${br}-${bc}`);
+      }
+    }
+    if (suppressNextUnitAnimRef.current) {
+      prevCompletedUnitsRef.current = completed;
+      suppressNextUnitAnimRef.current = false;
+      return;
+    }
+    const prev = prevCompletedUnitsRef.current;
+    const newlyCompleted = [...completed].filter((k) => !prev.has(k));
+    if (newlyCompleted.length) {
+      const toHighlight = new Set();
+      for (const key of newlyCompleted) {
+        if (key.startsWith("r-")) {
+          const r = parseInt(key.split("-")[1], 10);
+          cellsInRow(r).forEach((i) => toHighlight.add(i));
+        } else if (key.startsWith("c-")) {
+          const c = parseInt(key.split("-")[1], 10);
+          cellsInCol(c).forEach((i) => toHighlight.add(i));
+        } else if (key.startsWith("b-")) {
+          const parts = key.split("-");
+          const br = parseInt(parts[1], 10);
+          const bc = parseInt(parts[2], 10);
+          cellsInBoxRC(br, bc).forEach((i) => toHighlight.add(i));
+        }
+      }
+      setAnimCells((prevSet) => new Set([...(prevSet || new Set()), ...toHighlight]));
+      setTimeout(() => {
+        setAnimCells((prevSet) => {
+          const next = new Set(prevSet || new Set());
+          toHighlight.forEach((i) => next.delete(i));
+          return next;
+        });
+      }, 700);
+    }
+    prevCompletedUnitsRef.current = completed;
+  }, [values, solution]);
 
   function cellClasses(i) {
     const [r,c] = rcOf(i);
@@ -504,10 +608,12 @@ export default function SudokuApp() {
     let bg = "bg-white dark:bg-[#191D24]";
     let ring = "";
     if (selected!=null) {
-      if (i===selected) bg = "bg-white dark:bg-[#191D24] ring-2 ring-blue-400 dark:ring-[#93B8EC]";
+      if (i===selected) bg = "bg-white dark:bg-[#191D24] ring-4 ring-blue-500 ring-offset-2 ring-offset-white dark:ring-[#93B8EC] dark:ring-offset-[#1F242D]";
       else if (sameGroup(i)) bg = "bg-blue-50 dark:bg-[#262B36]";
     }
     if (sameValueAsSelected && values[i]===sameValueAsSelected && i!==selected) bg = "bg-amber-50 dark:bg-[#2a3f61]";
+
+    if (animCells.has(i)) { bg = "bg-emerald-100 dark:bg-[#1A2E2B]"; ring = " ring-2 ring-emerald-400 dark:ring-emerald-500"; }
 
     if (hint) {
       bg = "bg-slate-900/20 dark:bg-black/40";
@@ -530,13 +636,29 @@ export default function SudokuApp() {
     return `relative aspect-square flex items-center justify-center border border-slate-300 dark:border-[#47536B66] transition-colors duration-200${ring} ${boxRowBorder} ${boxColBorder} ${bg} ${wrong} ${lockedCls}`;
   }
 
+  const completedDigits = useMemo(() => {
+    const res = {};
+    for (let d = 1; d <= 9; d++) {
+      const idxs = range(81).filter((i) => solution[i] === d);
+      res[d] = idxs.length > 0 && idxs.every((i) => values[i] === d);
+    }
+    return res;
+  }, [solution, values]);
+
   const numberButton = (n) => (
     <button
       key={n}
       onClick={()=>setDigit(n)}
-      className="h-14 md:h-16 rounded-xl text-xl font-medium shadow-sm border w-full hover:bg-slate-100 active:scale-[0.98] transition duration-150 ease-out dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630]"
+      className="relative h-14 md:h-16 rounded-xl text-xl font-medium shadow-sm border w-full hover:bg-slate-100 active:scale-[0.98] transition duration-150 ease-out dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630]"
     >
       {n}
+      {completedDigits[n] && (
+        <span className="absolute right-2 top-1 text-emerald-600 dark:text-emerald-400" aria-label="completed">
+          <svg viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5">
+            <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.707a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
+          </svg>
+        </span>
+      )}
     </button>
   );
 
@@ -549,21 +671,21 @@ export default function SudokuApp() {
       <div className="max-w-7xl mx-auto p-3 sm:p-4 md:p-6 grid grid-cols-1 lg:grid-cols-[minmax(0,560px)_1fr] gap-4 md:gap-6 motion-safe:animate-fade-in-up">
         <div className="flex flex-col">
           <div className="flex flex-wrap gap-3 justify-between items-center mb-3">
-            <div className="flex flex-wrap gap-1 text-sm sm:gap-2">
+            <div className="flex flex-nowrap gap-1 overflow-x-auto -mx-1 px-1 text-xs sm:text-sm sm:flex-wrap sm:overflow-visible">
               {difficulties.map((d)=>(
                 <button
                   key={d}
                   onClick={()=>{setDifficulty(d); newGame(d);}}
-                  className={`px-3 py-1 rounded-full border dark:border-[#47536B66] transition-colors duration-200 ${d===difficulty?"bg-blue-600 text-white dark:bg-[#709DDB]":"bg-white hover:bg-slate-100 dark:bg-[#1F242D] dark:hover:bg-[#212630] dark:text-[#E3E8F2]"}`}
+                  className={`px-2 sm:px-3 py-1 rounded-full border whitespace-nowrap shrink-0 dark:border-[#47536B66] transition-colors duration-200 ${d===difficulty?"bg-blue-600 text-white dark:bg-[#709DDB]":"bg-white hover:bg-slate-100 dark:bg-[#1F242D] dark:hover:bg-[#212630] dark:text-[#E3E8F2]"}`}
                 >
                   {d}
                 </button>
               ))}
             </div>
-            <div className="flex gap-3 items-center text-sm">
+            <div className="flex gap-2 sm:gap-3 items-center text-xs sm:text-sm flex-wrap">
               <div>Mistakes <span className="font-semibold">{mistakes}/3</span></div>
               <div>Progress <span className="font-semibold">{progressCorrect}/{totalPlayable}</span></div>
-              <div>Score <span className="font-semibold">{scorePoints}</span></div>
+              <div>Score <span className={`font-semibold inline-block ${scoreBump ? 'motion-safe:animate-pop-in' : ''}`}>{displayedScore}</span></div>
               <div className="flex gap-2 items-center"><span>Time</span><span className="font-semibold">{fmt(elapsed)}</span>
                 <button onClick={()=>setPaused((p)=>!p)} className="ml-1 px-2 py-1 rounded border bg-white hover:bg-slate-100 transition-colors duration-200 dark:bg-[#1F242D] dark:border-[#47536B66] dark:hover:bg-[#212630] dark:text-[#E3E8F2]">{paused?"Resume":"Pause"}</button>
                 <button onClick={toggleTheme} className="ml-1 px-2 py-1 rounded border bg-white hover:bg-slate-100 transition-colors duration-200 dark:bg-[#1F242D] dark:border-[#47536B66] dark:hover:bg-[#212630] dark:text-[#E3E8F2]">{theme==="dark"?"🌙 Dark":"☀️ Classic"}</button>
@@ -586,6 +708,9 @@ export default function SudokuApp() {
                   ) : (
                     <span className="text-transparent">0</span>
                   )}
+                  {cellScoreBursts.filter((b)=>b.index===i).map((b)=> (
+                    <div key={b.id} className="pointer-events-none absolute -top-2 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded text-xs font-semibold bg-white/90 dark:bg-[#1F242D]/90 border border-slate-200 dark:border-[#47536B66] text-blue-600 dark:text-[#93B8EC] shadow-sm motion-safe:animate-score-float">+{b.amount}</div>
+                  ))}
                 </button>
               ))}
             </div>
@@ -620,9 +745,9 @@ export default function SudokuApp() {
             )}
 
             {hint && (
-              <div className="absolute inset-0 rounded-lg pointer-events-none">
-                <div className="absolute inset-0 rounded-lg bg-slate-900/60 motion-safe:animate-fade-in"/>
-                <div className="pointer-events-auto absolute right-2 top-2 md:right-[-18rem] md:top-6 w-[min(92vw,18rem)] md:w-72 bg-white dark:bg-[#1F242D] dark:text-[#E3E8F2] rounded-xl shadow-xl p-4 flex flex-col gap-3 border border-slate-200 dark:border-[#47536B66] motion-safe:animate-fade-in-up">
+              <div className="absolute inset-0 rounded-lg pointer-events-none z-40">
+                <div className="absolute inset-0 rounded-lg bg-slate-900/60 motion-safe:animate-fade-in z-40"/>
+                <div className="pointer-events-auto absolute right-2 top-2 md:right-[-18rem] md:top-6 w-[min(92vw,18rem)] md:w-72 bg-white dark:bg-[#1F242D] dark:text-[#E3E8F2] rounded-xl shadow-xl p-4 flex flex-col gap-3 border border-slate-200 dark:border-[#47536B66] motion-safe:animate-fade-in-up z-50">
                   <div className="text-base font-semibold">Last Remaining Cell</div>
                   {hintStep===0 && (
                     <div className="text-sm text-slate-700">Pay attention to <span className="font-medium text-blue-600">these cells</span> and the highlighted areas</div>
@@ -652,27 +777,52 @@ export default function SudokuApp() {
             )}
           </div>
 
-          <div className="mt-3 text-center text-sm text-slate-600 dark:text-[#94A0B8]">Select a cell, then tap a number to fill in the cell</div>
+          <div className="mt-3 text-center text-xs sm:text-sm text-slate-600 dark:text-[#94A0B8] hidden sm:block">Select a cell, then tap a number to fill in the cell</div>
         </div>
 
-        <div className="flex flex-col gap-4 motion-safe:animate-fade-in-up">
-          <div className="grid grid-cols-3 gap-3">
-            <button onClick={undo} className="flex items-center justify-center gap-2 h-12 sm:h-12 md:h-12 rounded-xl border bg-white hover:bg-slate-100 transition-colors duration-150 dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630]" title="Undo (Ctrl/Cmd+Z)"><span className="text-xl">↶</span><span>Undo</span></button>
-            <button onClick={erase} className="flex items-center justify-center gap-2 h-12 rounded-xl border bg-white hover:bg-slate-100 transition-colors duration-150 dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630]" title="Erase (Del)"><span className="text-xl">⌫</span><span>Erase</span></button>
-            <button onClick={()=>setNotesMode((x)=>!x)} className={`flex items-center justify-center gap-2 h-12 rounded-xl border transition-colors duration-150 ${notesMode?"bg-blue-600 text-white dark:bg-[#709DDB] dark:text-[#F8F9FC]":"bg-white hover:bg-slate-100 dark:bg-[#1F242D] dark:hover:bg-[#212630] dark:text-[#E3E8F2] dark:border-[#47536B66]"}`} title="Toggle notes (N)"><span className="text-xl">✎</span><span>Notes {notesMode?"ON":"OFF"}</span></button>
+        <div className="flex flex-col gap-3 md:gap-4 motion-safe:animate-fade-in-up">
+          <div className="grid grid-cols-3 gap-2 sm:gap-3">
+            <button onClick={undo} className="flex items-center justify-center gap-2 h-11 sm:h-12 rounded-xl border bg-white hover:bg-slate-100 transition-colors duration-150 dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630]" title="Undo (Ctrl/Cmd+Z)"><span className="text-xl">↶</span><span>Undo</span></button>
+            <button onClick={erase} className="flex items-center justify-center gap-2 h-11 sm:h-12 rounded-xl border bg-white hover:bg-slate-100 transition-colors duration-150 dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630]" title="Erase (Del)"><span className="text-xl">⌫</span><span>Erase</span></button>
+            <button onClick={()=>setNotesMode((x)=>!x)} className={`flex items-center justify-center gap-2 h-11 sm:h-12 rounded-xl border transition-colors duration-150 ${notesMode?"bg-blue-600 text-white dark:bg-[#709DDB] dark:text-[#F8F9FC]":"bg-white hover:bg-slate-100 dark:bg-[#1F242D] dark:hover:bg-[#212630] dark:text-[#E3E8F2] dark:border-[#47536B66]"}`} title="Toggle notes (N)"><span className="text-xl">✎</span><span>Notes {notesMode?"ON":"OFF"}</span></button>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-3 gap-2 sm:gap-3">
             {[1,2,3,4,5,6,7,8,9].map(numberButton)}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <button onClick={showHint} disabled={hintsLeft<=0} className="h-14 rounded-xl border bg-white hover:bg-slate-100 transition-colors duration-150 flex items-center justify-center gap-2 dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630]"><span className="text-xl">💡</span><span>Hint ({hintsLeft})</span></button>
-            <button onClick={()=>newGame(difficulty)} className="h-14 rounded-xl bg-blue-600 text-white hover:brightness-110 transition-colors duration-150 dark:bg-[#709DDB] dark:text-[#F8F9FC]">New Game</button>
+          <div className="grid grid-cols-2 gap-2 sm:gap-3">
+            <button onClick={showHint} disabled={hintsLeft<=0} className="h-12 sm:h-14 rounded-xl border bg-white hover:bg-slate-100 transition-colors duration-150 flex items-center justify-center gap-2 dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630]"><span className="text-xl">💡</span><span>Hint ({hintsLeft})</span></button>
+            <button onClick={()=>newGame(difficulty)} className="h-12 sm:h-14 rounded-xl bg-blue-600 text-white hover:brightness-110 transition-colors duration-150 dark:bg-[#709DDB] dark:text-[#F8F9FC]">New Game</button>
           </div>
 
-          <div className="text-xs text-slate-500">Shortcuts: 1–9 to enter, 0/Delete to erase, arrows to move, N for notes, H for hint, Ctrl/Cmd+Z undo.</div>
-          <div className="rounded-xl border bg-white dark:bg-[#1F242D] dark:border-[#47536B66] p-3">
+          <div className="text-xs text-slate-500 hidden sm:block">Shortcuts: 1–9 to enter, 0/Delete to erase, arrows to move, N for notes, H for hint, Ctrl/Cmd+Z undo.</div>
+
+          <div className="sm:hidden">
+            <button onClick={()=>setMobileLbOpen(v=>!v)} className="w-full h-11 rounded-xl border bg-white hover:bg-slate-100 transition-colors duration-150 dark:bg-[#1F242D] dark:text-[#E3E8F2] dark:border-[#47536B66] dark:hover:bg-[#212630] flex items-center justify-between px-3 text-sm">
+              <span>Leaderboard</span>
+              <span>{mobileLbOpen?"▲":"▼"}</span>
+            </button>
+            {mobileLbOpen && (
+              <div className="mt-2 rounded-xl border bg-white dark:bg-[#1F242D] dark:border-[#47536B66] p-3">
+                {sortedLeaderboard.length ? (
+                  <ul className="divide-y divide-slate-200 dark:divide-[#47536B66]">
+                    {sortedLeaderboard.slice(0, 10).map((r, i) => (
+                      <li key={r.id ?? i} className="py-2 text-sm grid grid-cols-[1fr_auto_auto] gap-2 items-center">
+                        <span className="truncate">{i+1}. {r.difficulty}</span>
+                        <span className="tabular-nums">{fmt(r.time || 0)}</span>
+                        <span className="font-semibold">{r.score}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="text-sm text-slate-500 dark:text-[#94A0B8]">No completed games yet</div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="hidden sm:block rounded-xl border bg-white dark:bg-[#1F242D] dark:border-[#47536B66] p-3">
             <div className="mb-2 font-semibold">Leaderboard</div>
             {sortedLeaderboard.length ? (
               <ul className="divide-y divide-slate-200 dark:divide-[#47536B66]">
